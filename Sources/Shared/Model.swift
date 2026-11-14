@@ -319,11 +319,18 @@ import Network
             if let id = selection, !notes.contains(where: { $0.id == id && !$0.locked && !$0.encrypted }) {
                 selection = nil; document = nil
             }
+            // A note moved to the Trash elsewhere (another device, scnotes) closes as this app's own Trash closes it;
+            // typing since the refresh began is kept as a draft.
+            var trashedElsewhere = false
+            if let id = selection, folder != "trash", notes.contains(where: { $0.id == id && $0.trashed }) {
+                preserveDraft(); hideSelection(in: [id]); trashedElsewhere = true
+            }
             if selection == nil, autoSelectFirst { selection = visibleNotes.first?.id }
             // A local draft keeps its original cloud baseline for conflict checks.
             if let id = selection, !dirty { await open(id) }
             status = "\(notes.filter { !$0.trashed }.count) notes · Updated \(Date().formatted(date: .omitted, time: .shortened))"
             if failures > 0 { status += " · \(failures) notes could not be downloaded" }
+            if trashedElsewhere { status += " · The open note was moved to the Trash" }
         } catch let error as SamsungHTTPError where error.path.hasPrefix("/auth/oauth2/") && [400, 401, 403].contains(error.status) {
             status = "Samsung sign-in expired · Cached notes and drafts retained. Choose Sign in with Samsung to reconnect."
         } catch {

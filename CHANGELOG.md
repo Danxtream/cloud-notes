@@ -4,6 +4,7 @@
 
 - Mac: an open window shows changes made with `scnotes` (and so by the Claude connector) without Refresh: edited and new notes, stars and Trash changes within a second, folder changes once the window has checked Samsung Cloud. A note with unsaved typing keeps it.
 - The window also refreshes when the app comes to the front, at most once a minute, so changes made on other devices show up.
+- A note open in the window closes when it is moved to the Trash on another device or with `scnotes`, as it does when trashed in the app; unsaved typing is kept as a draft.
 
 ## 2.0.2 — 2026-10-31
 
