@@ -130,6 +130,8 @@ struct NotesView: View {
         .onChange(of: model.document?.serverID) { _ in showDrawing = model.body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !(model.document?.drawingPages.isEmpty ?? true) }
         .onChange(of: model.folder) { _ in model.preserveDraft(); model.selection = model.visibleNotes.first?.id }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in model.preserveDraft() }
+        .onReceive(DistributedNotificationCenter.default().publisher(for: CommandLineTool.libraryChanged).receive(on: DispatchQueue.main)) { _ in model.libraryChangedElsewhere() }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in model.becameActive() }
         .task { await model.connect() }
         .background(GeometryReader { proxy in Color.clear.onAppear { adapt(to: proxy.size.width) }.onChange(of: proxy.size.width) { adapt(to: $0) } })
         .onChange(of: model.selection) { if $0 == nil && noteFullView { showList() } }

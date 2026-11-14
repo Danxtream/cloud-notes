@@ -31,6 +31,11 @@ import Network
     private var pathMonitor: NWPathMonitor?
     private var retryTask: Task<Void, Never>?
     private var syncing = false
+    /// When the library was last read from Samsung Cloud; see `becameActive`.
+    private var lastRefresh: Date?
+    /// Coming to the front refreshes the library at most this often (seconds).
+    static let activationRefreshInterval: TimeInterval = 60
+    private var outsideChangeTask: Task<Void, Never>?
     @Published var error: String?
     /// Cloud saves under way; autosave uploads in the background, so editing never waits for them.
     @Published var savesInFlight = 0
@@ -87,6 +92,29 @@ import Network
     }
     /// Refreshes the library, then saves notes waiting to sync.
     func refreshAndSync() async { await refresh(); await syncPending() }
+    /// Shows a change made outside this window, such as `scnotes` (and so the Claude connector) saving a note, as
+    /// Refresh does. A short pause lets several writes in a row share one refresh. A note with unsaved typing keeps it
+    /// (see `refresh`), and its next save meets the usual conflict check.
+    func libraryChangedElsewhere() {
+        outsideChangeTask?.cancel()
+        outsideChangeTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 500_000_000)
+            // A refresh, sync or library action under way may have read the library before the change: wait for it.
+            for _ in 0..<150 where !Task.isCancelled && (self?.busy == true || self?.syncing == true) {
+                try? await Task.sleep(nanoseconds: 200_000_000)
+            }
+            guard !Task.isCancelled else { return }
+            // Its own task: a newer change cancels this one, and cancelling would abort the refresh's requests.
+            Task { await self?.refreshAndSync() }
+        }
+    }
+    /// Refreshes when the app comes to the front, at most once a minute, so changes from the phone show up without
+    /// Refresh. Skipped until the first refresh after connecting, and while a refresh or sync is under way.
+    func becameActive() {
+        guard client != nil, !busy, !syncing, let lastRefresh,
+              Date().timeIntervalSince(lastRefresh) >= Self.activationRefreshInterval else { return }
+        Task { await refreshAndSync() }
+    }
     /// Follows the network: when the connection comes back, the library is refreshed and waiting notes are saved.
     private func watchNetwork() {
         guard pathMonitor == nil else { return }
@@ -246,7 +274,7 @@ import Network
     func refresh() async {
         guard let client, !busy else { return }
         preserveDraft()
-        busy = true; downloadedNotes = 0
+        busy = true; downloadedNotes = 0; lastRefresh = Date()
         status = notes.isEmpty ? "Reading Samsung Cloud…" : "Checking Samsung Cloud for changes…"
         defer { busy = false }
         do {

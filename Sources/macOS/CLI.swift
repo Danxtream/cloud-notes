@@ -74,6 +74,18 @@ enum CommandLineTool {
     }
     static let valueOptions: Set<String> = ["folder", "limit", "title", "body", "body-file", "sort"]
     static let flagOptions: Set<String> = ["json", "offline", "trash", "xml", "markdown", "discard-draft", "help", "reverse"]
+    /// Commands that write to Samsung Cloud. After one, a running app window refreshes (see `libraryChanged`).
+    static let writeCommands: Set<String> = ["new", "edit", "favorite", "unfavorite", "trash", "restore", "delete",
+                                             "mkdir", "folder-color", "rename-folder", "trash-folder"]
+    /// Tells a running app window that scnotes changed the library, so it shows the change without Refresh. It carries
+    /// no note details: any process on this Mac can observe distributed notifications.
+    static let libraryChanged = Notification.Name("local.samsung-cloud-notes.library-changed")
+    /// Posts `libraryChanged` after a write command, also after a failed one, which may have reached Samsung Cloud
+    /// before failing. AppKit holds distributed notifications for apps in the background unless they are sent at once.
+    static func announceChange(after command: String) {
+        guard writeCommands.contains(command) else { return }
+        DistributedNotificationCenter.default().postNotificationName(libraryChanged, object: nil, userInfo: nil, deliverImmediately: true)
+    }
 
     static func run(_ arguments: [String]) -> Never {
         guard let command = arguments.first, !["help", "-h", "--help"].contains(command) else { print(usage); exit(0) }
@@ -85,8 +97,9 @@ enum CommandLineTool {
         Task { @MainActor in
             do {
                 try await perform(command, options)
+                announceChange(after: command)
                 exit(0)
-            } catch { fail(error) }
+            } catch { announceChange(after: command); fail(error) }
         }
         RunLoop.main.run()
         exit(0)

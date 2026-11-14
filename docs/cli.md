@@ -9,6 +9,7 @@ The command line runs inside the signed app executable (`SamsungCloudNotes --cli
 - It reuses the Mac app's native sign-in, automatic renewal and Keychain helper. Sign in once in the app.
 - It shares the app's revision-aware cache under `~/Library/Application Support/SamsungCloudNotes/`. Unchanged notes are never downloaded twice.
 - Without `--offline`, read commands refresh the index from Samsung Cloud and fall back to the cache, with a warning on stderr, when offline.
+- After a command that changes notes or folders, an open app window refreshes on its own and shows the change.
 
 ## Install
 

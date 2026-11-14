@@ -1,5 +1,10 @@
 # Changelog
 
+## 2.0.3 — 2026-11-14
+
+- Mac: an open window shows changes made with `scnotes` (and so by the Claude connector) within a moment, without Refresh. A note with unsaved typing keeps it.
+- The window also refreshes when the app comes to the front, at most once a minute, so changes made on other devices show up.
+
 ## 2.0.2 — 2026-10-31
 
 - Mac: folder deletion, creation, renaming and colour changes update locally before syncing. Deleting a folder immediately removes its branch and shows its notes in Trash.
