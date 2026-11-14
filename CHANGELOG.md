@@ -1,5 +1,12 @@
 # Changelog
 
+## 2.0.2 — 2026-10-31
+
+- Mac: folder deletion, creation, renaming and colour changes update locally before syncing. Deleting a folder immediately removes its branch and shows its notes in Trash.
+- Note trash, restore and permanent deletion update immediately; sync failures restore the prior state. Restore paths are retained in the cache.
+- Favorite stars update immediately while the existing note upload queue syncs them.
+- Successful library actions update the cache without a full-library reload; local validation rejects invalid operations before showing a change.
+
 ## 2.0.1 — 2026-10-31
 
 - Mac: move folders between branches by dragging onto another folder or using **Move Folder To**. Choose **Top Level**, or drop onto the **Folders** heading, to remove nesting. Subfolders, notes and colours are retained.

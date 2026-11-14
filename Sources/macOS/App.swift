@@ -553,7 +553,8 @@ struct NotesView: View {
                 do {
                     try SelfTest.run()
                     try await NotesModel.testImmediateFolderMoves()
-                    print("Offline self-tests passed (including immediate folder moves and rollback).")
+                    try await NotesModel.testImmediateLibraryActions()
+                    print("Offline self-tests passed (including immediate library actions and rollback).")
                     exit(0)
                 } catch { fputs("Self-test failed: \(error.localizedDescription)\n", stderr); exit(1) }
             }

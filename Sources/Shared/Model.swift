@@ -293,29 +293,17 @@ import Network
     }
     /// Where a new folder goes: inside the selected folder, or at the top level when All notes, Trash or a built-in folder is selected.
     var newFolderParent: String { folders.contains { $0.id == folder } && !folder.contains(":///") ? folder : "root" }
-    /// Creates a folder in Samsung Cloud, inside `parent` or else where `newFolderParent` says, refreshes the library and
-    /// selects the new folder.
+    /// Creates and selects the local folder before submitting the same ID to Samsung Cloud.
     func createFolder(named name: String, in parent: String? = nil) async {
         guard let client, !busy else { return }
-        busy = true; status = "Creating folder…"
-        do {
-            let created = try await client.createFolder(named: name, in: parent ?? newFolderParent)
-            busy = false
-            await refresh()
-            folder = created.id
-            status = "Created folder \(created.name)"
-        } catch { busy = false; self.error = error.localizedDescription; status = "The folder was not created." }
+        let created = FolderRecord(id: UUID().uuidString.lowercased(), name: name, parent: parent ?? newFolderParent)
+        await applyFolderCreation(created) { folder in
+            _ = try await client.createFolder(named: folder.name, in: folder.parent, id: folder.id)
+        }
     }
-    /// Renames a folder in Samsung Cloud and refreshes the library.
     func renameFolder(_ id: String, to name: String) async {
         guard let client, !busy else { return }
-        busy = true; status = "Renaming folder…"
-        do {
-            try await client.renameFolder(id, to: name)
-            busy = false
-            await refresh()
-            status = "Renamed the folder to \(name.trimmingCharacters(in: .whitespacesAndNewlines))"
-        } catch { busy = false; self.error = error.localizedDescription; status = "The folder was not renamed." }
+        await applyFolderEdit(id, name: name) { try await client.renameFolder(id, to: name) }
     }
     /// Update the visible tree before the first network suspension; the client verifies the cloud parent.
     func moveFolder(_ id: String, to parent: String) async {
@@ -388,31 +376,15 @@ import Network
             guard !submitted, model.error != nil, model.folders.map(\.parent) == initial.map(\.parent) else { throw NotesError.message("Invalid local move was submitted.") }
         }
     }
-    /// Moves a folder, its subfolders and their notes to the Trash in Samsung Cloud, then shows All notes if the
-    /// selected folder went with it.
+    /// Removes the branch and trashes its notes locally before syncing; locked contents are refused locally too.
     func trashFolder(_ id: String) async {
         guard let client, !busy else { return }
-        preserveDraft(); busy = true; status = "Moving the folder to the Trash…"
-        do {
-            try await client.trashFolder(id, locked: Set(notes.filter { $0.locked || $0.encrypted }.map(\.resourceID)))
-            busy = false
-            let gone = Set([id] + folders.descendants(of: id))
-            await refresh()
-            if gone.contains(folder) { folder = "all" }
-            if let selection, notes.first(where: { $0.id == selection })?.trashed == true { self.selection = nil; document = nil }
-            status = "Moved the folder and its notes to the Trash. Samsung Notes deletes them for good after 30 days."
-        } catch { busy = false; self.error = error.localizedDescription; status = "The folder was not deleted." }
+        let locked = Set(notes.filter { $0.locked || $0.encrypted }.map(\.resourceID))
+        await applyFolderTrash(id) { try await client.trashFolder(id, locked: locked) }
     }
-    /// Changes a folder's colour in Samsung Cloud and refreshes the library.
     func setFolderColor(_ id: String, _ color: FolderColor) async {
         guard let client, !busy else { return }
-        busy = true; status = "Changing the folder's colour…"
-        do {
-            try await client.setFolderColor(id, color)
-            busy = false
-            await refresh()
-            status = "Folder colour changed to \(color.name.lowercased())"
-        } catch { busy = false; self.error = error.localizedDescription; status = "The folder's colour was not changed." }
+        await applyFolderEdit(id, color: color) { try await client.setFolderColor(id, color) }
     }
     /// Creates a text note in the selected folder (none for All notes, Trash or a built-in folder), refreshes the
     /// library and opens the new note. The first time, the simplest cached text note lends its structure.
@@ -431,37 +403,46 @@ import Network
     /// Stars or unstars a note through the usual save path (one upload per note), so it can't collide with an autosave.
     /// An open note keeps its current text; another note is downloaded first so the star goes onto the newest revision.
     func setFavorite(_ id: String, _ on: Bool) async {
-        guard let client else { return }
+        guard let client, !busy, let index = notes.firstIndex(where: { $0.id == id }) else { return }
+        let previous = notes[index].favorite
+        notes[index].favorite = on
+        starChanges[id] = on
         do {
             let isOpen = selection == id && document != nil
             let base = isOpen ? document! : try await client.download(id)
             if !isOpen { loaded[id] = base }
-            starChanges[id] = on
             await upload(base, title: isOpen ? title : base.title, body: isOpen ? body : base.body, styled: isOpen ? styledBody : nil)
             if starChanges[id] == nil { status = on ? "Added to Favorites." : "Removed from Favorites." }
-        } catch { self.error = error.localizedDescription }
+            else if starChanges[id] == on, !uploading.contains(id) {
+                starChanges[id] = nil
+                if let index = notes.firstIndex(where: { $0.id == id }) { notes[index].favorite = previous }
+                error = saveError ?? "The favorite change was not confirmed. Refresh before trying again."
+            }
+        } catch {
+            if starChanges[id] == on {
+                starChanges[id] = nil
+                if let index = notes.firstIndex(where: { $0.id == id }) { notes[index].favorite = previous }
+            }
+            self.error = error.localizedDescription
+        }
     }
     enum NoteChange { case trash, restore, deleteForever }
-    /// Moves a note to the Trash, restores it to its folder, or deletes it for good (only from the Trash), then
-    /// refreshes the library. Samsung Notes deletes trashed notes for good after 30 days.
+    /// Update Trash and the note list immediately, then confirm the change with Samsung Cloud.
     func change(note id: String, _ change: NoteChange) async {
         guard let client, !busy, let note = notes.first(where: { $0.id == id }) else { return }
-        preserveDraft(); busy = true
-        status = change == .trash ? "Moving to Trash…" : change == .restore ? "Restoring…" : "Deleting…"
-        do {
+        let originalFolders = folders
+        await applyNoteChange(id, change) {
             switch change {
-            case .trash: try await client.setNoteState(note, to: "trashed", folders: folders)
-            case .restore: try await client.setNoteState(note, to: "normal", folders: folders)
-            case .deleteForever: try await client.deleteNote(note, folders: folders)
+            case .trash: return try await client.setNoteState(note, to: "trashed", folders: originalFolders)
+            case .restore: return try await client.setNoteState(note, to: "normal", folders: originalFolders)
+            case .deleteForever: try await client.deleteNote(note, folders: originalFolders); return nil
             }
-            busy = false
-            if selection == id { selection = nil; document = nil }
-            await refresh()
-            status = change == .trash ? "Moved to Trash. Samsung Notes deletes it for good after 30 days."
-                : change == .restore ? "Restored \(note.title)." : "Deleted \(note.title) for good."
-        } catch { busy = false; self.error = error.localizedDescription; status = "The note was not changed." }
+        }
     }
-    private func describe(_ index: Int, document: CloudDocument) { notes[index].describe(document) }
+    private func describe(_ index: Int, document: CloudDocument) {
+        notes[index].describe(document)
+        if let desired = starChanges[notes[index].id] { notes[index].favorite = desired }
+    }
     func select(_ id: String?) async {
         autosaveTask?.cancel()
         preserveDraft()
@@ -649,5 +630,242 @@ extension NoteRecord {
         // Samsung Notes shows displayCreatedTime (milliseconds); the resource's createdTime is in microseconds.
         created = Double(document.resource.first("attributes")?.attr("displayCreatedTime") ?? "")
             ?? Double(document.resource.attr("createdTime")).map { $0 / 1000 }
+    }
+}
+
+extension NotesModel {
+    /// Apply before awaiting the network. Tree mutations are serialized; failures restore the cache as well.
+    @discardableResult
+    func syncLocalAction(_ action: String, apply: () -> Void, rollback: () -> Void, sync: () async throws -> Void) async -> Bool {
+        guard !busy else { return false }
+        preserveDraft(); busy = true
+        defer { busy = false }
+        apply()
+        status = "\(action) locally · Syncing…"
+        do { try await sync() }
+        catch {
+            rollback()
+            try? cache?.saveIndex(CloudIndex(notes: notes, folders: folders))
+            self.error = error.localizedDescription
+            status = "Sync failed · Previous state restored. Refresh before trying again."
+            return false
+        }
+        status = "\(action) · Synced"
+        do { try cache?.saveIndex(CloudIndex(notes: notes, folders: folders)) }
+        catch { self.error = "The change synced, but its local cache could not be updated: " + error.localizedDescription }
+        return true
+    }
+    private func checkedFolderName(_ raw: String, parent: String, excluding id: String? = nil) throws -> String {
+        let name = try CloudClient.folderName(raw)
+        guard !folders.contains(where: { $0.id != id && $0.parent == parent && $0.name.compare(name, options: [.caseInsensitive, .diacriticInsensitive]) == .orderedSame }) else {
+            throw NotesError.message("A folder with this name already exists there.")
+        }
+        return name
+    }
+    func applyFolderCreation(_ candidate: FolderRecord, sync: (FolderRecord) async throws -> Void) async {
+        guard !busy else { return }
+        var created = candidate
+        do {
+            guard !created.parent.contains(":///"), created.parent == "root" || folders.contains(where: { $0.id == created.parent }) else {
+                throw NotesError.message("That destination cannot contain a new folder. Refresh and try again.")
+            }
+            created.name = try checkedFolderName(created.name, parent: created.parent)
+        } catch { self.error = error.localizedDescription; return }
+        let previousFolder = folder, previousSelection = selection
+        await syncLocalAction("Created folder", apply: {
+            folders.append(created); folder = created.id
+        }, rollback: {
+            folders.removeAll { $0.id == created.id }
+            if folder == created.id { folder = previousFolder; selection = previousSelection }
+        }, sync: { try await sync(created) })
+    }
+    func applyFolderEdit(_ id: String, name: String? = nil, color: FolderColor? = nil, sync: () async throws -> Void) async {
+        guard !busy, let original = folders.first(where: { $0.id == id }) else { return }
+        guard !id.contains(":///") else { error = "Built-in folders cannot be edited."; return }
+        var edited = original
+        do { if let name { edited.name = try checkedFolderName(name, parent: original.parent, excluding: id) } }
+        catch { self.error = error.localizedDescription; return }
+        if let color { edited.color = color.stored }
+        await syncLocalAction("Updated folder", apply: {
+            if let i = folders.firstIndex(where: { $0.id == id }) { folders[i] = edited }
+        }, rollback: {
+            if let i = folders.firstIndex(where: { $0.id == id }) { folders[i] = original }
+        }, sync: sync)
+    }
+    /// Cancel a stale note-open or autosave before hiding the selected note; its draft has already been preserved.
+    private func hideSelection(in ids: Set<String>) {
+        if let selection, ids.contains(selection) {
+            generation += 1
+            autosaveTask?.cancel(); draftTask?.cancel()
+            document = nil; self.selection = nil
+        }
+    }
+    func applyFolderTrash(_ id: String, sync: () async throws -> Void) async {
+        guard !busy, folders.contains(where: { $0.id == id }) else { return }
+        guard !id.contains(":///") else { error = "Built-in folders cannot be deleted."; return }
+        let removed = Set([id] + folders.descendants(of: id))
+        let affected = notes.filter { !$0.trashed && removed.contains($0.folder) }
+        guard !affected.contains(where: { $0.locked || $0.encrypted }) else {
+            error = "This folder holds a locked note. Unlock or move it in Samsung Notes first."; return
+        }
+        let ids = Set(affected.map(\.id))
+        guard uploading.isDisjoint(with: ids) else { error = "A note in this folder is still saving. Try again when it finishes."; return }
+        let previousFolders = folders, previousFolder = folder, previousSelection = selection
+        let previousPending = pending.intersection(ids), previousConflicted = conflicted.intersection(ids)
+        await syncLocalAction("Moved folder and its notes to Trash", apply: {
+            hideSelection(in: ids)
+            let now = Date().timeIntervalSince1970 * 1000
+            for i in notes.indices where ids.contains(notes[i].id) {
+                notes[i].restorePath = CloudClient.restorePath(of: notes[i].folder, folders: previousFolders)
+                notes[i].trashed = true; notes[i].trashedTime = now
+            }
+            folders.removeAll { removed.contains($0.id) }
+            if removed.contains(folder) { folder = "all" }
+            pending.subtract(ids); conflicted.subtract(ids)
+        }, rollback: {
+            folders = previousFolders
+            for original in affected {
+                if let i = notes.firstIndex(where: { $0.id == original.id }) {
+                    notes[i].folder = original.folder; notes[i].trashed = original.trashed
+                    notes[i].trashedTime = original.trashedTime; notes[i].restorePath = original.restorePath
+                }
+            }
+            if removed.contains(previousFolder), folder == "all", selection == nil { folder = previousFolder; selection = previousSelection }
+            else if selection == nil, let previousSelection, ids.contains(previousSelection) { selection = previousSelection }
+            pending.formUnion(previousPending); conflicted.formUnion(previousConflicted)
+        }, sync: sync)
+    }
+    @discardableResult
+    func applyNoteChange(_ id: String, _ change: NoteChange, sync: () async throws -> String?) async -> Bool {
+        guard !busy, let index = notes.firstIndex(where: { $0.id == id }) else { return false }
+        let original = notes[index]
+        guard !uploading.contains(id) else { error = "This note is still saving. Try again when it finishes."; return false }
+        guard change != .deleteForever || original.trashed else { error = "Move the note to Trash before deleting it for good."; return false }
+        guard change != .restore || original.trashed, change != .trash || !original.trashed else { return false }
+        let previousSelection = selection, wasPending = pending.contains(id), wasConflicted = conflicted.contains(id)
+        return await syncLocalAction(change == .trash ? "Moved note to Trash" : change == .restore ? "Restored note" : "Deleted note", apply: {
+            hideSelection(in: [id])
+            switch change {
+            case .trash:
+                notes[index].restorePath = CloudClient.restorePath(of: original.folder, folders: folders)
+                notes[index].folder = "root"; notes[index].trashed = true; notes[index].trashedTime = Date().timeIntervalSince1970 * 1000
+            case .restore:
+                notes[index].folder = CloudClient.restoreParent(original.restorePath ?? "", folders: folders)
+                notes[index].trashed = false; notes[index].trashedTime = nil
+            case .deleteForever: notes.remove(at: index)
+            }
+            pending.remove(id); conflicted.remove(id)
+        }, rollback: {
+            if let i = notes.firstIndex(where: { $0.id == id }) {
+                notes[i].folder = original.folder; notes[i].trashed = original.trashed
+                notes[i].trashedTime = original.trashedTime; notes[i].restorePath = original.restorePath
+            } else { notes.insert(original, at: min(index, notes.count)) }
+            if selection == nil, previousSelection == id { selection = id }
+            if wasPending { pending.insert(id) }; if wasConflicted { conflicted.insert(id) }
+        }, sync: {
+            if let confirmedParent = try await sync(), let i = notes.firstIndex(where: { $0.id == id }) {
+                notes[i].folder = confirmedParent
+            }
+        })
+    }
+}
+
+extension NotesModel {
+    /// Deferred synthetic syncs check the visible state before yielding, after yielding, and after success/failure.
+    static func testImmediateLibraryActions() async throws {
+        func check(_ condition: Bool, _ message: String) throws { if !condition { throw NotesError.message(message) } }
+        func fixture() -> NotesModel {
+            let m = NotesModel()
+            m.folders = [FolderRecord(id: "a", name: "A", parent: "root"), FolderRecord(id: "b", name: "B", parent: "a"),
+                         FolderRecord(id: "c", name: "C", parent: "root")]
+            m.notes = [NoteRecord(id: "n", resourceID: "rn", commit: "old", modified: 1, locked: false, encrypted: false, folder: "b"),
+                       NoteRecord(id: "other", resourceID: "ro", commit: "old", modified: 1, locked: false, encrypted: false, folder: "c")]
+            m.folder = "b"; m.selection = "n"; m.pending = ["n"]
+            return m
+        }
+        for fail in [false, true] {
+            let m = fixture()
+            await m.applyFolderTrash("a") {
+                try check(m.folders.map(\.id) == ["c"] && m.notes[0].trashed && !m.notes[1].trashed, "Folder trash waited for sync or changed unrelated notes.")
+                try check(m.folder == "all" && m.selection == nil && m.busy && !m.pending.contains("n"), "Folder trash selection or pending state mismatch.")
+                await Task.yield()
+                try check(m.notes[0].trashed && m.folders.count == 1, "Folder trash disappeared while syncing.")
+                // An unrelated autosave completes while metadata sync is in flight; rollback must retain it.
+                m.notes[1].commit = "new"
+                if fail { throw NotesError.message("Synthetic sync failure") }
+            }
+            try check(!m.busy && m.notes[1].commit == "new", "Folder trash overwrote an unrelated save.")
+            if fail {
+                try check(m.error == "Synthetic sync failure" && m.folders.map(\.id) == ["a", "b", "c"] && !m.notes[0].trashed && m.folder == "b" && m.selection == "n" && m.pending.contains("n"), "Folder trash rollback mismatch.")
+            } else { try check(m.error == nil && m.folders.count == 1 && m.notes[0].trashed, "Folder trash did not stay applied.") }
+            for colorOnly in [false, true] {
+                let edit = fixture()
+                await edit.applyFolderEdit("b", name: colorOnly ? nil : "Renamed", color: colorOnly ? .blue : nil) {
+                    try check(colorOnly ? edit.folders[1].folderColor == .blue : edit.folders[1].name == "Renamed", "Folder edit waited for cloud.")
+                    await Task.yield()
+                    if fail { throw NotesError.message("Synthetic sync failure") }
+                }
+                try check(!edit.busy, "Folder edit left busy set.")
+                if fail { try check(edit.error == "Synthetic sync failure" && edit.folders[1].name == "B" && edit.folders[1].folderColor == .grey, "Folder edit rollback failed.") }
+                else { try check(edit.error == nil && (colorOnly ? edit.folders[1].folderColor == .blue : edit.folders[1].name == "Renamed"), "Folder edit confirmation failed.") }
+            }
+            let create = fixture()
+            await create.applyFolderCreation(FolderRecord(id: "new", name: " New ", parent: "c")) { added in
+                try check(create.folders.last?.id == "new" && create.folder == "new" && added.name == "New", "Folder creation waited for cloud or changed its ID.")
+                await Task.yield()
+                if fail { throw NotesError.message("Synthetic sync failure") }
+            }
+            try check(!create.busy && (fail ? create.folders.count == 3 && create.folder == "b" : create.folders.count == 4 && create.folder == "new"), "Folder creation completion mismatch.")
+            try check(fail ? create.error == "Synthetic sync failure" : create.error == nil, "Folder creation sync error mismatch.")
+            for change in [NoteChange.trash, .restore, .deleteForever] {
+                let note = fixture()
+                if change != .trash {
+                    note.notes[0].trashed = true; note.notes[0].folder = "root"
+                    note.notes[0].restorePath = "uncategorized:///A/B"
+                    note.folder = "trash"
+                }
+                let initial = note.notes[0]
+                let applied = await note.applyNoteChange("n", change) {
+                    switch change {
+                    case .trash: try check(note.notes[0].trashed && note.notes[0].folder == "root", "Note trash waited for sync.")
+                    case .restore: try check(!note.notes[0].trashed && note.notes[0].folder == "b", "Note restore waited for sync or lost its folder.")
+                    case .deleteForever: try check(!note.notes.contains(where: { $0.id == "n" }), "Permanent deletion waited for sync.")
+                    }
+                    await Task.yield()
+                    if let i = note.notes.firstIndex(where: { $0.id == "other" }) { note.notes[i].commit = "new" }
+                    if fail { throw NotesError.message("Synthetic sync failure") }
+                    return change == .restore ? "b" : change == .trash ? "root" : nil
+                }
+                try check(applied != fail && !note.busy && note.notes.last?.commit == "new", "Note mutation completion or unrelated save mismatch.")
+                if fail { try check(note.error == "Synthetic sync failure" && note.notes[0].id == "n" && note.notes[0].folder == initial.folder && note.notes[0].trashed == initial.trashed && note.selection == "n", "Note mutation rollback failed.") }
+                else { try check(note.error == nil, "Note mutation did not confirm.") }
+            }
+        }
+        let invalid = fixture(); var sent = false
+        invalid.notes[0].locked = true
+        await invalid.applyFolderTrash("a") { sent = true }
+        try check(!sent && invalid.folders.count == 3 && !invalid.notes[0].trashed, "Locked contents were trashed locally.")
+        invalid.notes[0].locked = false; invalid.error = nil
+        await invalid.applyFolderEdit("b", name: " ") { sent = true }
+        try check(!sent && invalid.error != nil && invalid.folders[1].name == "B", "Invalid folder name was submitted.")
+        invalid.error = nil
+        await invalid.applyFolderCreation(FolderRecord(id: "duplicate", name: "a", parent: "root")) { _ in sent = true }
+        try check(!sent && invalid.error != nil && invalid.folders.count == 3, "Duplicate local folder was submitted.")
+        invalid.error = nil
+        let deleted = await invalid.applyNoteChange("n", .deleteForever) { sent = true; return nil }
+        try check(!deleted && !sent && invalid.notes.count == 2, "A normal note was permanently deleted.")
+        let star = fixture()
+        let unstarred = try CloudDocument(serverID: "n", data: Data("<CompareNoteView><noteResource id=\"rn\"><attributes isFavorite=\"false\"/></noteResource><commitId>new</commitId></CompareNoteView>".utf8))
+        star.starChanges["n"] = true; star.notes[0].favorite = true
+        star.describe(0, document: unstarred)
+        try check(star.notes[0].isFavorite, "An older document overwrote a pending local star.")
+        star.starChanges["n"] = nil; star.describe(0, document: unstarred)
+        try check(!star.notes[0].isFavorite, "A confirmed star state was not reflected.")
+        // Optional restore paths retain compatibility with pre-2.0.2 cached records.
+        let encoded = try JSONEncoder().encode(invalid.notes[0])
+        var json = try JSONSerialization.jsonObject(with: encoded) as! [String: Any]
+        json.removeValue(forKey: "restorePath")
+        let old = try JSONDecoder().decode(NoteRecord.self, from: JSONSerialization.data(withJSONObject: json))
+        try check(old.restorePath == nil, "Older cache no longer decodes.")
     }
 }

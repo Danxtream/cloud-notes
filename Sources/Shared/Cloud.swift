@@ -7,7 +7,7 @@ import FoundationXML
 import CryptoKit
 import Security
 
-let appVersion = "2.0.1"
+let appVersion = "2.0.2"
 let appShortVersion = appVersion.components(separatedBy: "-")[0]
 /// The name people see: Finder, the Dock, the menu bar, window titles and scnotes. The bundle ID, executable,
 /// data folder and Keychain helper keep the original project's names so sign-in and local data carry over.
@@ -134,6 +134,8 @@ struct NoteRecord: Identifiable, Codable {
     var isFavorite: Bool { favorite == true }
     /// When the note was moved to the Trash (milliseconds), from its tree node.
     var trashedTime: Double? = nil
+    /// Original folder path, retained for immediate local Restore (optional for older caches).
+    var restorePath: String? = nil
     /// When the note was created (milliseconds), from its document; nil until the document has been read.
     var created: Double? = nil
     /// Days until Samsung Notes deletes a trashed note for good: it empties its Trash after 30 days.
@@ -501,6 +503,7 @@ final class CloudClient {
                     notes[id]?.folder = node.value("parentFolderNodeId")
                     notes[id]?.trashed = state == "trashed"
                     notes[id]?.trashedTime = Double(node.value("trashedTime"))
+                    notes[id]?.restorePath = CloudClient.TreeNodeFields(node).restorePath
                     if state == "deleted" { notes.removeValue(forKey: id) }
                 }
             }
@@ -595,7 +598,7 @@ final class CloudClient {
     }
     /// Creates a folder under `parent` ("root" for the top level) the way Samsung Notes does, then reads the
     /// tree back to confirm Samsung stored it. Built-in folders such as Math notes cannot hold subfolders.
-    func createFolder(named rawName: String, in parent: String) async throws -> FolderRecord {
+    func createFolder(named rawName: String, in parent: String, id: String = UUID().uuidString.lowercased()) async throws -> FolderRecord {
         let name = try Self.folderName(rawName)
         guard !parent.contains(":///") else { throw NotesError.message("Built-in folders cannot contain subfolders.") }
         let elements = try await treeElements()
@@ -606,7 +609,6 @@ final class CloudClient {
         if siblings.contains(where: { $0.name.compare(name, options: [.caseInsensitive, .diacriticInsensitive]) == .orderedSame }) {
             throw NotesError.message("A folder named \"\(name)\" already exists there.")
         }
-        let id = UUID().uuidString.lowercased()
         let now = Int64(Date().timeIntervalSince1970 * 1000)
         let body = Self.newFolderXML(id: id, name: name, parent: parent, order: siblings.count, latestSync: tree.map(\.synced).max() ?? 0, now: now,
                                      ancestors: Self.ancestors(of: parent, in: elements))
@@ -798,7 +800,8 @@ final class CloudClient {
     /// tree node as Samsung Notes does: a trashed note sits at the top level with its folder kept in `restorePath`, and
     /// Samsung Notes deletes it for good 30 days after `trashedTime`. A restored note goes back to that folder, or to the
     /// top level if the folder is gone. The tree is read again to confirm the change.
-    func setNoteState(_ note: NoteRecord, to state: String, folders: [FolderRecord]) async throws {
+    @discardableResult
+    func setNoteState(_ note: NoteRecord, to state: String, folders: [FolderRecord]) async throws -> String {
         let nodes = try await treeElements()
         guard let node = nodes.first(where: { $0.attr("id") == note.resourceID && $0.attr("type") == "note" }) else {
             throw NotesError.message("Samsung Cloud no longer lists this note. Refresh and try again.")
@@ -818,6 +821,7 @@ final class CloudClient {
         guard try await treeNodes().contains(where: { $0.id == note.resourceID && $0.state == state }) else {
             throw NotesError.message("Samsung accepted the change, but the note's state did not update. Refresh and check it.")
         }
+        return fields.parent
     }
     /// Deletes a note in the Trash for good, as Samsung Notes does from its Trash: the tree node becomes "deleted",
     /// then the note itself is removed with `DELETE /notes/{id}?syncModifiedTime=…`. Notes outside the Trash are refused.
