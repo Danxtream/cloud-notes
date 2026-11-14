@@ -247,6 +247,32 @@ enum CommandLineTool {
             try cache.saveIndex(index)
             if failures > 0 { fputs("scnotes: \(failures) notes could not be downloaded.\n", stderr) }
         }
+        /// Puts a note this command just saved into the cached note list, so a running app window shows it at once (see
+        /// `NotesModel.libraryChangedElsewhere`); the window's own refresh then confirms it. A new note goes into `folder`.
+        func cacheSaved(_ saved: CloudDocument, folder: String = "root") throws {
+            var index = self.index
+            if !index.notes.contains(where: { $0.id == saved.serverID }) {
+                index.notes.insert(NoteRecord(id: saved.serverID, resourceID: "", commit: "", modified: 0, locked: false, encrypted: false, folder: folder), at: 0)
+            }
+            guard let position = index.notes.firstIndex(where: { $0.id == saved.serverID }) else { return }
+            index.notes[position].commit = saved.commit
+            index.notes[position].modified = Date().timeIntervalSince1970 * 1000
+            index.notes[position].describe(saved)
+            try cache.saveIndex(index)
+        }
+        /// Puts a Trash change this command just made into the cached note list (see `cacheSaved`): the note's new
+        /// folder and state, or no note at all after a permanent deletion (`folder` nil).
+        func cacheTrashChange(_ note: NoteRecord, trashed: Bool, folder: String?) throws {
+            var index = self.index
+            guard let position = index.notes.firstIndex(where: { $0.id == note.id }) else { return }
+            if let folder {
+                if trashed { index.notes[position].restorePath = CloudClient.restorePath(of: note.folder, folders: index.folders) }
+                index.notes[position].folder = folder
+                index.notes[position].trashed = trashed
+                index.notes[position].trashedTime = trashed ? Date().timeIntervalSince1970 * 1000 : nil
+            } else { index.notes.remove(at: position) }
+            try cache.saveIndex(index)
+        }
         func folderName(_ id: String) -> String { index.folders.first { $0.id == id }?.name ?? "" }
         func folderPath(_ id: String) -> String { index.folders.path(of: id) }
         /// A folder by ID, path ("Dev/Repos") or name. A name shared by several folders must be given as a path.
@@ -345,6 +371,7 @@ enum CommandLineTool {
         if let issue = editIssue(document) { throw Failure(message: issue) }
         let fresh = try await library.client.save(document, title: document.title, body: document.body, favorite: on)
         try library.cache.save(fresh, revision: fresh.commit)
+        try library.cacheSaved(fresh)
         print(on ? "Added \"\(title)\" to Favorites." : "Removed \"\(title)\" from Favorites.")
     }
 
@@ -357,14 +384,17 @@ enum CommandLineTool {
         switch command {
         case "trash":
             guard !note.trashed else { print("\"\(title)\" is already in the Trash."); return }
-            try await library.client.setNoteState(note, to: "trashed", folders: library.index.folders)
+            let folder = try await library.client.setNoteState(note, to: "trashed", folders: library.index.folders)
+            try library.cacheTrashChange(note, trashed: true, folder: folder)
             print("Moved \"\(title)\" to the Trash. Samsung Notes deletes it for good after 30 days; scnotes restore brings it back.")
         case "restore":
             guard note.trashed else { print("\"\(title)\" is not in the Trash."); return }
-            try await library.client.setNoteState(note, to: "normal", folders: library.index.folders)
+            let folder = try await library.client.setNoteState(note, to: "normal", folders: library.index.folders)
+            try library.cacheTrashChange(note, trashed: false, folder: folder)
             print("Restored \"\(title)\".")
         default:
             try await library.client.deleteNote(note, folders: library.index.folders)
+            try library.cacheTrashChange(note, trashed: true, folder: nil)
             print("Deleted \"\(title)\" for good.")
         }
     }
@@ -432,6 +462,7 @@ enum CommandLineTool {
         let template = try LocalStore.noteTemplate(choosingFrom: Array(library.documents.values))
         let created = try await library.client.createNote(title: title, body: body, in: folder, template: template)
         try library.cache.save(created, revision: created.commit)
+        try library.cacheSaved(created, folder: folder)
         let path = folder == "root" ? "" : library.folderPath(folder)
         if options.json { try printJSON(["id": created.serverID, "title": created.title, "folderId": folder, "folderPath": path, "revision": created.commit]) }
         else { print("Created \(created.serverID)\t\(created.title)\(path.isEmpty ? "" : "\t[\(path)]")") }
@@ -534,9 +565,7 @@ enum CommandLineTool {
         try LocalStore.archiveDraft(id: record.id)
         let fresh = try await library.client.save(document, title: title, body: body, styled: styled)
         try library.cache.save(fresh, revision: fresh.commit)
-        var index = library.index
-        if let position = index.notes.firstIndex(where: { $0.id == record.id }) { index.notes[position].commit = fresh.commit; index.notes[position].describe(fresh) }
-        try library.cache.saveIndex(index)
+        try library.cacheSaved(fresh)
         try LocalStore.writeDraft(id: record.id, title: fresh.title, body: fresh.body, commit: fresh.commit, styled: fresh.bodyObject?.value("text"), saved: true)
         print("Saved \"\(fresh.title.isEmpty ? record.title : fresh.title)\" to Samsung Cloud and verified the readback. A pre-save backup is in \(LocalStore.root.appendingPathComponent("Backups").path).")
     }

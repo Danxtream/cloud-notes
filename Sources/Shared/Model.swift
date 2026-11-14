@@ -92,9 +92,10 @@ import Network
     }
     /// Refreshes the library, then saves notes waiting to sync.
     func refreshAndSync() async { await refresh(); await syncPending() }
-    /// Shows a change made outside this window, such as `scnotes` (and so the Claude connector) saving a note, as
-    /// Refresh does. A short pause lets several writes in a row share one refresh. A note with unsaved typing keeps it
-    /// (see `refresh`), and its next save meets the usual conflict check.
+    /// Shows a change made outside this window, such as `scnotes` (and so the Claude connector) saving a note: at once
+    /// from the shared cache, which scnotes updates after saving a note, then from Samsung Cloud as Refresh does, which
+    /// also catches folder changes and takes several seconds. A short pause lets several writes in a row share one
+    /// refresh. A note with unsaved typing keeps it (see `refresh`), and its next save meets the usual conflict check.
     func libraryChangedElsewhere() {
         outsideChangeTask?.cancel()
         outsideChangeTask = Task { [weak self] in
@@ -105,7 +106,10 @@ import Network
             }
             guard !Task.isCancelled else { return }
             // Its own task: a newer change cancels this one, and cancelling would abort the refresh's requests.
-            Task { await self?.refreshAndSync() }
+            Task {
+                await self?.refresh(fromCache: true)
+                await self?.refreshAndSync()
+            }
         }
     }
     /// Refreshes when the app comes to the front, at most once a minute, so changes from the phone show up without
@@ -271,15 +275,20 @@ import Network
         updatePending()
         status = "Cached notes · Last synced " + snapshot.updated.formatted(date: .abbreviated, time: .shortened)
     }
-    func refresh() async {
+    /// Reads the note list from Samsung Cloud and downloads changed notes. With `fromCache` it reads the list scnotes
+    /// keeps in the shared cache instead, which takes no network time: scnotes updates that list after it saves a note.
+    /// A cache refresh downloads nothing and leaves the cache as it is.
+    func refresh(fromCache: Bool = false) async {
         guard let client, !busy else { return }
         preserveDraft()
-        busy = true; downloadedNotes = 0; lastRefresh = Date()
-        status = notes.isEmpty ? "Reading Samsung Cloud…" : "Checking Samsung Cloud for changes…"
+        busy = true; downloadedNotes = 0
+        if !fromCache { lastRefresh = Date(); status = notes.isEmpty ? "Reading Samsung Cloud…" : "Checking Samsung Cloud for changes…" }
         defer { busy = false }
         do {
             let previous = Dictionary(uniqueKeysWithValues: notes.map { ($0.id, $0.commit) })
-            let index = try await client.loadIndex()
+            let index: CloudIndex
+            if fromCache { guard let snapshot = cache?.snapshot() else { return }; index = snapshot.index }
+            else { index = try await client.loadIndex() }
             notes = index.notes; folders = index.folders
             let allowed = Set(notes.filter { !$0.locked && !$0.encrypted }.map(\.id))
             loaded = loaded.filter { allowed.contains($0.key) }
@@ -289,6 +298,7 @@ import Network
                 var doc: CloudDocument?
                 if previous[record.id] == record.commit, let existing = loaded[record.id] { doc = existing }
                 else if let cached = cache?.document(record) { doc = cached; loaded[record.id] = cached }
+                else if fromCache { continue }
                 else {
                     do {
                         let fresh = try await client.download(record.id)
@@ -302,8 +312,10 @@ import Network
                 }
                 if let doc, let i = notes.firstIndex(where: { $0.id == record.id }) { describe(i, document: doc) }
             }
-            try cache?.prune(notes)
-            try cache?.saveIndex(CloudIndex(notes: notes, folders: folders))
+            if !fromCache {
+                try cache?.prune(notes)
+                try cache?.saveIndex(CloudIndex(notes: notes, folders: folders))
+            }
             if let id = selection, !notes.contains(where: { $0.id == id && !$0.locked && !$0.encrypted }) {
                 selection = nil; document = nil
             }
