@@ -190,9 +190,20 @@ struct NotesView: View {
                 }
             } header: {
                 HStack {
-                    Text("Folders")
-                        .help("Drop a folder here to move it to the top level")
-                        .dropDestination(for: String.self) { items, _ in moveDroppedFolder(items, to: "root") }
+                    // The top level is a folder of its own in Samsung Notes, holding the notes that are in no folder. A
+                    // section header is not a row of the list, so it selects "root" itself and draws its own highlight.
+                    let selected = model.folder == "root"
+                    Button { model.folder = "root" } label: {
+                        Text("Folders")
+                            .foregroundStyle(selected ? AnyShapeStyle(Color.white) : AnyShapeStyle(.secondary))
+                            .padding(.horizontal, 6).padding(.vertical, 2)
+                            .background(RoundedRectangle(cornerRadius: 5).fill(selected ? Color.accentColor : Color.clear))
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help("Show the notes that aren't in any folder. Drop a folder here to move it to the top level")
+                    .accessibilityLabel("Folders: notes not in any folder")
+                    .dropDestination(for: String.self) { items, _ in moveDroppedFolder(items, to: "root") }
                     Spacer()
                     Button { newFolderParent = nil; newFolderName = ""; creatingFolder = true } label: { Image(systemName: "plus") }
                         .buttonStyle(.borderless).disabled(model.busy || model.account.isEmpty)
@@ -404,6 +415,15 @@ struct NotesView: View {
         }
         // Going back from a fully open note builds the list anew; bring that note back into view once its rows are laid out.
         .onAppear { if let id = model.selection { DispatchQueue.main.async { proxy.scrollTo(id, anchor: .center) } } }
+        // Folders (the top level) is a heading rather than a folder row, so the list says what it holds.
+        .safeAreaInset(edge: .top, spacing: 0) {
+            if model.folder == "root" {
+                let count = model.visibleNotes.count
+                Text("Folders: " + (count == 0 ? "no notes outside folders" : count == 1 ? "1 note not in any folder" : "\(count) notes not in any folder"))
+                    .font(.caption).foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 12).padding(.vertical, 6).background(.bar)
+            }
+        }
         }
         .onDeleteCommand {
             guard let id = model.selection, let note = model.notes.first(where: { $0.id == id }) else { return }
