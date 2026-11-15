@@ -40,6 +40,7 @@ enum CommandLineTool {
       trash NOTE                     Move a note to the Trash (Samsung Notes empties it after 30 days)
       restore NOTE                   Bring a note back from the Trash to its folder
       delete NOTE                    Delete a note that is in the Trash for good
+      move NOTE FOLDER               Move a note into FOLDER, or out of every folder with /
       mkdir PATH                     Create a folder in Samsung Cloud, e.g. "Dev/New ideas"
       folder-color PATH COLOR        Give a folder one of Samsung Notes' colours: grey, red, orange, yellow,
                                      light-green, green, light-blue, blue, violet, light-purple, pink, light-brown
@@ -75,7 +76,7 @@ enum CommandLineTool {
     static let valueOptions: Set<String> = ["folder", "limit", "title", "body", "body-file", "sort"]
     static let flagOptions: Set<String> = ["json", "offline", "trash", "xml", "markdown", "discard-draft", "help", "reverse"]
     /// Commands that write to Samsung Cloud. After one, a running app window refreshes (see `libraryChanged`).
-    static let writeCommands: Set<String> = ["new", "edit", "favorite", "unfavorite", "trash", "restore", "delete",
+    static let writeCommands: Set<String> = ["new", "edit", "favorite", "unfavorite", "trash", "restore", "delete", "move",
                                              "mkdir", "folder-color", "rename-folder", "trash-folder"]
     /// Tells a running app window that scnotes changed the library, so it shows the change without Refresh. It carries
     /// no note details: any process on this Mac can observe distributed notifications.
@@ -161,6 +162,7 @@ enum CommandLineTool {
         case "edit": try arguments(1, "NOTE [--title TEXT] [--body TEXT | --body-file PATH|-] [--markdown]"); try await edit(options.positional[0], options)
         case "mkdir": try arguments(1, "PATH"); try await mkdir(options.positional[0], options)
         case "trash", "restore", "delete": try arguments(1, "NOTE"); try await change(command, options.positional[0], options)
+        case "move": try arguments(2, "NOTE FOLDER"); try await move(options.positional[0], to: options.positional[1], options)
         case "favorite", "unfavorite": try arguments(1, "NOTE"); try await star(command == "favorite", options.positional[0], options)
         case "new": try arguments(1, "TITLE [--folder PATH] [--body TEXT | --body-file PATH|-]"); try await new(options.positional[0], options)
         case "template":
@@ -271,6 +273,13 @@ enum CommandLineTool {
                 index.notes[position].trashed = trashed
                 index.notes[position].trashedTime = trashed ? Date().timeIntervalSince1970 * 1000 : nil
             } else { index.notes.remove(at: position) }
+            try cache.saveIndex(index)
+        }
+        /// Puts a note move this command just made into the cached note list (see `cacheSaved`).
+        func cacheMove(_ note: NoteRecord, to folder: String) throws {
+            var index = self.index
+            guard let position = index.notes.firstIndex(where: { $0.id == note.id }) else { return }
+            index.notes[position].folder = folder
             try cache.saveIndex(index)
         }
         func folderName(_ id: String) -> String { index.folders.first { $0.id == id }?.name ?? "" }
@@ -397,6 +406,21 @@ enum CommandLineTool {
             try library.cacheTrashChange(note, trashed: true, folder: nil)
             print("Deleted \"\(title)\" for good.")
         }
+    }
+
+    /// Moves the note NOTE names into the folder FOLDER names, or out of every folder with "/".
+    @MainActor static func move(_ query: String, to path: String, _ options: Options) async throws {
+        if options.offline { throw Failure(message: "move writes to Samsung Cloud; run it without --offline.", code: 2) }
+        let library = try await Library.load(offline: false, strict: true)
+        let note = try library.resolve(query)
+        let title = note.title.isEmpty ? note.id : note.title
+        guard !note.trashed else { throw Failure(message: "Restore the note from the Trash first.") }
+        guard !note.locked, !note.encrypted else { throw Failure(message: "Locked notes can only be moved in Samsung Notes.") }
+        let parent = path == "/" ? "root" : try library.folder(path).id
+        guard note.folder != parent else { print("\"\(title)\" is already there."); return }
+        try await library.client.moveNote(note, to: parent, folders: library.index.folders)
+        try library.cacheMove(note, to: parent)
+        print(parent == "root" ? "Moved \"\(title)\" out of its folder." : "Moved \"\(title)\" to \(library.folderPath(parent)).")
     }
 
     /// Creates the last folder in PATH inside the folder the rest of PATH names (top level for a bare name).

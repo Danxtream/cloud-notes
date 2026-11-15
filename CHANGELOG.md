@@ -6,6 +6,7 @@
 - The window also refreshes when the app comes to the front, at most once a minute, so changes made on other devices show up.
 - A note open in the window closes when it is moved to the Trash on another device or with `scnotes`, as it does when trashed in the app; unsaved typing is kept as a draft.
 - Mac: click **Folders** in the sidebar to see the notes that aren't in any folder, the top level that new notes go into in Samsung Notes. A new note made there stays out of folders.
+- Mac: move a note into another folder, or out of every folder, by dragging it onto a folder or onto **Folders**, or with **Move To** in its right-click menu. `scnotes move NOTE FOLDER` does the same (`/` for no folder).
 
 ## 2.0.2 — 2026-10-31
 

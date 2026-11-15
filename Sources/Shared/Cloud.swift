@@ -702,6 +702,48 @@ final class CloudClient {
             throw NotesError.message("Samsung accepted the request, but the folder move was not confirmed. Refresh before trying again.")
         }
     }
+    /// The tree nodes for moving note `resourceID` into folder `parent` ("root" for no folder). A note's folder is its tree
+    /// node's parent, so only that node changes, as Restore puts a note back into its folder; its restore path follows it,
+    /// as after a Restore, and the folders above both places go along as in `moveFolderNodes`. Built-in folders such as
+    /// Screen off memos are left alone.
+    static func moveNoteNodes(_ resourceID: String, to parent: String, in nodes: [XMLElement], folders: [FolderRecord], now: Int64) throws -> [TreeNodeFields] {
+        guard let node = nodes.first(where: { $0.attr("id") == resourceID && $0.attr("type") == "note" && $0.value("state") == "normal" }) else {
+            throw NotesError.message("Samsung Cloud no longer lists this note outside the Trash. Refresh and try again.")
+        }
+        var fields = TreeNodeFields(node)
+        if fields.parent == parent { return [] }
+        guard !parent.contains(":///"), !fields.parent.contains(":///") else {
+            throw NotesError.message("Notes can't be moved into or out of built-in folders such as Screen off memos.")
+        }
+        guard parent == "root" || nodes.contains(where: { $0.attr("id") == parent && $0.attr("type") == "folder" && $0.value("state") == "normal" }) else {
+            throw NotesError.message("The destination folder no longer exists. Refresh and try again.")
+        }
+        let oldParent = fields.parent
+        fields.parent = parent; fields.modified = now
+        fields.restorePath = Self.restorePath(of: parent, folders: folders)
+        var changed = [fields], included: Set<String> = [resourceID]
+        for ancestor in Self.ancestors(of: parent, in: nodes) + Self.ancestors(of: oldParent, in: nodes) {
+            if included.insert(ancestor.id).inserted {
+                var value = ancestor
+                if value.id == parent || value.id == oldParent { value.modified = now }
+                changed.append(value)
+            }
+        }
+        return changed
+    }
+    /// Moves a note into folder `parent` ("root" for no folder; see `moveNoteNodes`), then reads the tree back to confirm it.
+    func moveNote(_ note: NoteRecord, to parent: String, folders: [FolderRecord]) async throws {
+        let nodes = try await treeElements()
+        let now = Int64(Date().timeIntervalSince1970 * 1000)
+        let changed = try Self.moveNoteNodes(note.resourceID, to: parent, in: nodes, folders: folders, now: now)
+        guard !changed.isEmpty else { return }
+        let latest = nodes.compactMap { Int64($0.value("syncModifiedTime")) }.max() ?? 0
+        let body = Self.folderResourceXML(changed, latestSync: latest, now: now)
+        _ = try await request("/samsungnotes/v1/folder", method: "PATCH", body: body, contentType: "application/xml;Charset=utf-8")
+        guard try await treeNodes().contains(where: { $0.id == note.resourceID && $0.parent == parent && $0.state == "normal" }) else {
+            throw NotesError.message("Samsung accepted the request, but the note move was not confirmed. Refresh before trying again.")
+        }
+    }
     /// The tree nodes for moving folder `id` to the Trash as Samsung Notes 4.4.48 does (seen on a phone): the folder moves
     /// to the top level with a restore path to where it was, everything inside it (subfolders and notes) is marked
     /// trashed where it stands with its own restore path, and the folders above it go along with a fresh modified time

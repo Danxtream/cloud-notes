@@ -185,7 +185,7 @@ struct NotesView: View {
                     }
                     .tag(node.id)
                     .draggable("scnotes-folder:" + node.id)
-                    .dropDestination(for: String.self) { items, _ in moveDroppedFolder(items, to: node.id) }
+                    .dropDestination(for: String.self) { items, _ in moveDropped(items, to: node.id) }
                     .contextMenu { folderMenu(node.folder) }
                 }
             } header: {
@@ -201,9 +201,9 @@ struct NotesView: View {
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .help("Show the notes that aren't in any folder. Drop a folder here to move it to the top level")
+                    .help("Show the notes that aren't in any folder. Drop a note or folder here to move it to the top level")
                     .accessibilityLabel("Folders: notes not in any folder")
-                    .dropDestination(for: String.self) { items, _ in moveDroppedFolder(items, to: "root") }
+                    .dropDestination(for: String.self) { items, _ in moveDropped(items, to: "root") }
                     Spacer()
                     Button { newFolderParent = nil; newFolderName = ""; creatingFolder = true } label: { Image(systemName: "plus") }
                         .buttonStyle(.borderless).disabled(model.busy || model.account.isEmpty)
@@ -335,7 +335,29 @@ struct NotesView: View {
               id != parent, !model.folders.descendants(of: id).contains(parent) else { return false }
         return parent == "root" || model.folders.contains(where: { $0.id == parent })
     }
-    func moveDroppedFolder(_ items: [String], to parent: String) -> Bool {
+    /// Whether note `id` can move into folder `parent` ("root" for no folder); see `NotesModel.applyNoteMove`.
+    func canMoveNote(_ id: String, to parent: String) -> Bool {
+        guard !model.account.isEmpty, let note = model.notes.first(where: { $0.id == id }), !note.trashed, !note.locked, !note.encrypted,
+              note.folder != parent, !note.folder.contains(":///"), !parent.contains(":///") else { return false }
+        return parent == "root" || model.folders.contains(where: { $0.id == parent })
+    }
+    /// The note's Move To menu: Folders (no folder) and every folder it isn't in.
+    @ViewBuilder func noteMoveMenu(_ note: NoteRecord) -> some View {
+        if canMoveNote(note.id, to: "root") {
+            Button("Folders (no folder)") { Task { await model.moveNote(note.id, to: "root") } }
+        }
+        ForEach(model.folders.filter { canMoveNote(note.id, to: $0.id) }) { destination in
+            Button(model.folders.path(of: destination.id)) { Task { await model.moveNote(note.id, to: destination.id) } }
+        }
+    }
+    /// A note or folder dropped on a folder, or on the Folders heading ("root"), moves there.
+    func moveDropped(_ items: [String], to parent: String) -> Bool {
+        if items.count == 1, let item = items.first, item.hasPrefix("scnotes-note:") {
+            let id = String(item.dropFirst("scnotes-note:".count))
+            guard !model.busy, canMoveNote(id, to: parent) else { return false }
+            Task { await model.moveNote(id, to: parent) }
+            return true
+        }
         guard items.count == 1, let item = items.first, item.hasPrefix("scnotes-folder:") else { return false }
         let id = String(item.dropFirst("scnotes-folder:".count))
         guard canMoveFolder(id, to: parent) else { return false }
@@ -389,7 +411,10 @@ struct NotesView: View {
                 } else {
                     Text(Date(timeIntervalSince1970: note.modified / 1000), style: .date).font(.caption2).foregroundStyle(.secondary)
                 }
-            }.padding(.vertical, 5).tag(note.id)
+            }.padding(.vertical, 5)
+            // Dropped on a folder or on the Folders heading, the note moves there (see `moveDropped`).
+            .draggable("scnotes-note:" + note.id)
+            .tag(note.id)
         }
         // The list's own double-click (and Return) action: a gesture on the rows would hold every single click back
         // until the double-click interval passed, so selecting a note would lag.
@@ -400,6 +425,7 @@ struct NotesView: View {
                     Button("Delete Forever…", role: .destructive) { pendingDelete = note.id }
                 } else {
                     Button(note.isFavorite ? "Remove from Favorites" : "Add to Favorites") { Task { await model.setFavorite(note.id, !note.isFavorite) } }
+                    Menu("Move To") { noteMoveMenu(note) }.disabled(model.busy || note.locked || note.encrypted)
                     Button("Move to Trash") { Task { await model.change(note: note.id, .trash) } }
                 }
                 Divider()

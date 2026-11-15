@@ -38,6 +38,7 @@ If the directory is not on your `PATH`, the installer prints the line to add to 
 | `scnotes favorite NOTE` / `unfavorite NOTE` | Star or unstar a note (Favorites in Samsung Notes); its text is unchanged |
 | `scnotes trash NOTE` | Move a note to the Trash; Samsung Notes deletes it for good after 30 days |
 | `scnotes restore NOTE` | Bring a note back from the Trash to the folder it was in |
+| `scnotes move NOTE FOLDER` | Move a note into FOLDER (a path or a unique name), or out of every folder with `/` |
 | `scnotes delete NOTE` | Delete a note that is already in the Trash from Samsung Cloud for good; other devices keep their copy in their own Trash until it is emptied |
 | `scnotes mkdir PATH` | Create a folder in Samsung Cloud; `Dev/New ideas` creates *New ideas* inside *Dev* |
 | `scnotes folder-color PATH COLOR` | Give a folder one of Samsung Notes' twelve colours: grey, red, orange, yellow, light-green, green, light-blue, blue, violet, light-purple, pink, light-brown |

@@ -486,6 +486,13 @@ import Network
             }
         }
     }
+    /// Moves note `id` into folder `parent` ("root" for no folder): the list changes at once, then Samsung Cloud confirms
+    /// it, and a failed move puts the note back.
+    func moveNote(_ id: String, to parent: String) async {
+        guard let client, !busy, let note = notes.first(where: { $0.id == id }) else { return }
+        let originalFolders = folders
+        await applyNoteMove(id, to: parent) { try await client.moveNote(note, to: parent, folders: originalFolders) }
+    }
     private func describe(_ index: Int, document: CloudDocument) {
         notes[index].describe(document)
         if let desired = starChanges[notes[index].id] { notes[index].favorite = desired }
@@ -815,6 +822,30 @@ extension NotesModel {
             }
         })
     }
+    /// The local half of `moveNote`; the cloud step is supplied separately so it can be checked offline.
+    @discardableResult
+    func applyNoteMove(_ id: String, to parent: String, sync: () async throws -> Void) async -> Bool {
+        guard !busy, let index = notes.firstIndex(where: { $0.id == id }), notes[index].folder != parent else { return false }
+        let original = notes[index]
+        do {
+            guard !original.trashed else { throw NotesError.message("Restore the note from the Trash before moving it.") }
+            guard !original.locked, !original.encrypted else { throw NotesError.message("Locked notes can only be moved in Samsung Notes.") }
+            guard !parent.contains(":///"), !original.folder.contains(":///") else {
+                throw NotesError.message("Notes can't be moved into or out of built-in folders such as Screen off memos.")
+            }
+            guard parent == "root" || folders.contains(where: { $0.id == parent }) else { throw NotesError.message("That folder no longer exists. Refresh and try again.") }
+            guard !uploading.contains(id) else { throw NotesError.message("This note is still saving. Try again when it finishes.") }
+        } catch { self.error = error.localizedDescription; return false }
+        let previousSelection = selection
+        return await syncLocalAction(parent == "root" ? "Moved note out of its folder" : "Moved note to \(folders.path(of: parent))", apply: {
+            notes[index].folder = parent
+            // A folder view no longer lists the note, so it closes there, as after Move to Trash.
+            if folder != "all", folder != "favorites", folder != parent { hideSelection(in: [id]) }
+        }, rollback: {
+            if let i = notes.firstIndex(where: { $0.id == id }) { notes[i].folder = original.folder }
+            if selection == nil, previousSelection == id { selection = id }
+        }, sync: sync)
+    }
 }
 
 extension NotesModel {
@@ -864,6 +895,15 @@ extension NotesModel {
             }
             try check(!create.busy && (fail ? create.folders.count == 3 && create.folder == "b" : create.folders.count == 4 && create.folder == "new"), "Folder creation completion mismatch.")
             try check(fail ? create.error == "Synthetic sync failure" : create.error == nil, "Folder creation sync error mismatch.")
+            let move = fixture()
+            let moved = await move.applyNoteMove("n", to: "c") {
+                try check(move.notes[0].folder == "c" && move.selection == nil && move.busy, "Note move waited for sync or kept the moved note open.")
+                await Task.yield()
+                if fail { throw NotesError.message("Synthetic sync failure") }
+            }
+            try check(moved != fail && !move.busy, "Note move completion mismatch.")
+            if fail { try check(move.error == "Synthetic sync failure" && move.notes[0].folder == "b" && move.selection == "n", "Note move rollback failed.") }
+            else { try check(move.error == nil && move.notes[0].folder == "c", "Note move did not stay applied.") }
             for change in [NoteChange.trash, .restore, .deleteForever] {
                 let note = fixture()
                 if change != .trash {
@@ -901,6 +941,8 @@ extension NotesModel {
         invalid.error = nil
         let deleted = await invalid.applyNoteChange("n", .deleteForever) { sent = true; return nil }
         try check(!deleted && !sent && invalid.notes.count == 2, "A normal note was permanently deleted.")
+        let builtIn = await invalid.applyNoteMove("n", to: "math:///") { sent = true }
+        try check(!builtIn && !sent && invalid.error != nil && invalid.notes[0].folder == "b", "A note was moved into a built-in folder.")
         let star = fixture()
         let unstarred = try CloudDocument(serverID: "n", data: Data("<CompareNoteView><noteResource id=\"rn\"><attributes isFavorite=\"false\"/></noteResource><commitId>new</commitId></CompareNoteView>".utf8))
         star.starChanges["n"] = true; star.notes[0].favorite = true

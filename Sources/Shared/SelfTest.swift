@@ -117,6 +117,21 @@ enum SelfTest {
         guard moveXML.rootElement()?.first("nodeList")?.elements(forName: "node").first?.value("parentFolderNodeId") == "d" else {
             throw NotesError.message("Folder move XML mismatch.")
         }
+        // A note moves by its own tree node, with the folders above both places; its restore path follows it.
+        let moveFolders = [FolderRecord(id: "a", name: "Dev", parent: "root"), FolderRecord(id: "b", name: "Repos", parent: "a"),
+                           FolderRecord(id: "c", name: "Other", parent: "root"), FolderRecord(id: "d", name: "Destination", parent: "c")]
+        let noteMove = try CloudClient.moveNoteNodes("n", to: "d", in: moveNodes, folders: moveFolders, now: 99)
+        guard noteMove.map(\.id) == ["n", "d", "c", "b", "a"], noteMove[0].type == "note", noteMove[0].parent == "d", noteMove[0].modified == 99,
+              noteMove[0].restorePath == "uncategorized:///Other/Destination", noteMove[1].modified == 99, noteMove[2].modified == 2, noteMove[3].modified == 99,
+              try CloudClient.moveNoteNodes("n", to: "root", in: moveNodes, folders: moveFolders, now: 99).first?.parent == "root",
+              try CloudClient.moveNoteNodes("n", to: "b", in: moveNodes, folders: moveFolders, now: 99).isEmpty else {
+            throw NotesError.message("Note move nodes mismatch.")
+        }
+        for destination in ["gone", "math:///", "n"] {
+            var rejected = false
+            do { _ = try CloudClient.moveNoteNodes("n", to: destination, in: moveNodes, folders: moveFolders, now: 99) } catch { rejected = true }
+            guard rejected else { throw NotesError.message("Invalid note move was accepted: \(destination).") }
+        }
         let tree = [FolderRecord(id: "a", name: "Dev", parent: "root"), FolderRecord(id: "b", name: "Repos", parent: "a")]
         guard CloudClient.restorePath(of: "b", folders: tree) == "uncategorized:///Dev/Repos", CloudClient.restorePath(of: "root", folders: tree) == "uncategorized:///",
               CloudClient.restoreParent("uncategorized:///Dev/Repos", folders: tree) == "b", CloudClient.restoreParent("uncategorized:///Gone", folders: tree) == "root",
