@@ -20,6 +20,8 @@ The app and credential helper must share a signing certificate. The helper is re
 
 The command line is part of the app executable (`--cli`), so every Mac build includes it; see [the CLI guide](cli.md).
 
+`bash scripts/install-macos.sh` installs that build into `/Applications`. It quits a running copy, copies the installed app to `dist/previous-install-<time>/` (or `BACKUP_DIR`), replaces the app's contents in place and reopens it. The installed app is never moved aside: the Dock and aliases follow a moved app, so they would go on opening the old copy.
+
 ## iOS
 
 `iOS/SamsungCloudNotes.xcodeproj` uses folder-synchronized groups for `Sources/Shared`, `Sources/iOS` and `iOS/Resources`; adding a Swift file to those folders needs no project edit. A build phase copies the project and upstream notices into the app's `Notices/` folder. Set your own team for device builds.
